@@ -1,0 +1,151 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+    function isValidLanguage(lang) {
+      return lang in ['HINGLISH', 'ENGLISH', 'HINDI'];
+    }
+
+    function isValidVoicePersona(persona) {
+      return persona in ['AANYA', 'TARA', 'MEERA', 'DIYA'];
+    }
+
+    function isValidMemoryCategory(cat) {
+      return cat in ['LANGUAGE', 'STYLE', 'APPS', 'ROUTINES', 'DEVICE', 'PROJECTS', 'EDITING', 'GENERAL'];
+    }
+
+    function isValidExecutionStatus(status) {
+      return status in ['SUCCESS', 'PARTIAL', 'AWAITING_CONFIRMATION', 'GUIDANCE_ONLY', 'BLOCKED', 'FAILED'];
+    }
+
+    function isValidUserPreference(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.assistantName is string && data.assistantName.size() >= 1 && data.assistantName.size() <= 40 &&
+             data.userAddressName is string && data.userAddressName.size() >= 1 && data.userAddressName.size() <= 40 &&
+             data.language is string && isValidLanguage(data.language) &&
+             data.voicePersona is string && isValidVoicePersona(data.voicePersona) &&
+             data.hdHumanVoiceEnabled is bool &&
+             data.friendlyCompanionMode is bool &&
+             data.conciseReplies is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCloudMemory(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.category is string && isValidMemoryCategory(data.category) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 1000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCloudCommandLog(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userUtterance is string && data.userUtterance.size() >= 1 && data.userUtterance.size() <= 1000 &&
+             data.jarvisReply is string && data.jarvisReply.size() >= 1 && data.jarvisReply.size() <= 2000 &&
+             data.stepsSummary is string && data.stepsSummary.size() <= 500 &&
+             data.status is string && isValidExecutionStatus(data.status) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    // --- USER PREFERENCES ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'assistantName', 'userAddressName', 'language',
+                         'voicePersona', 'hdHumanVoiceEnabled', 'friendlyCompanionMode',
+                         'conciseReplies', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'assistantName', 'userAddressName', 'language',
+                         'voicePersona', 'hdHumanVoiceEnabled', 'friendlyCompanionMode',
+                         'conciseReplies', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserPreference(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserPreference(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'assistantName', 'userAddressName', 'language', 'voicePersona',
+                         'hdHumanVoiceEnabled', 'friendlyCompanionMode', 'conciseReplies', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // --- APPROVED PERSONAL MEMORIES ---
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(memoryId) &&
+                         incoming().keys().hasAll(['userId', 'category', 'title', 'content', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'category', 'title', 'content', 'createdAt', 'updatedAt']) &&
+                         isValidCloudMemory(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(memoryId) &&
+                         isValidCloudMemory(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'content', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(memoryId);
+      }
+
+      // --- COMMAND AUDIT LOGS (Immutable append-only per user, deletable by owner) ---
+      match /commandLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(logId) &&
+                         incoming().keys().hasAll(['userId', 'userUtterance', 'jarvisReply', 'stepsSummary', 'status', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'userUtterance', 'jarvisReply', 'stepsSummary', 'status', 'createdAt']) &&
+                         isValidCloudCommandLog(incoming(), userId);
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+    }
+  }
+}

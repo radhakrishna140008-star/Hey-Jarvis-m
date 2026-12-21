@@ -21,7 +21,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.History
@@ -81,6 +85,11 @@ fun MemoryPrivacyScreen(
     onSaveMemory: (MemoryCategory, String, String) -> Unit,
     onDeleteMemory: (Long) -> Unit,
     onClearAllMemories: () -> Unit,
+    userEmail: String = "",
+    userDisplayName: String = "",
+    cloudSyncStatus: String = "Synced",
+    cloudSyncError: String? = null,
+    onSignOut: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val extraColors = LocalJarvisColors.current
@@ -116,6 +125,85 @@ fun MemoryPrivacyScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        // Google Account & Cloud Sync Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(
+                    1.dp,
+                    if (cloudSyncError == null) extraColors.verified.copy(alpha = 0.55f)
+                    else MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
+                ),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AccountCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(34.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = userDisplayName.ifBlank { "Google Account" },
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                if (userEmail.isNotBlank()) {
+                                    Text(
+                                        text = userEmail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onSignOut,
+                            modifier = Modifier.testTag("sign_out_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Logout,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Sign Out")
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = if (cloudSyncError == null) Icons.Filled.CloudDone else Icons.Filled.CloudOff,
+                            contentDescription = null,
+                            tint = if (cloudSyncError == null) extraColors.verified else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (cloudSyncError == null) {
+                                "Cloud Sync: $cloudSyncStatus (preferences, memories & logs)"
+                            } else {
+                                "Cloud Sync issue: $cloudSyncError"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (cloudSyncError == null) extraColors.verified else MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
             }
         }
 

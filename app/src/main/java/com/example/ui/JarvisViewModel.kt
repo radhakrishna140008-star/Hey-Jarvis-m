@@ -71,12 +71,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val userPreferences: StateFlow<JarvisUserPreferences> get() = runtime.userPreferences
     val memories: StateFlow<List<MemoryEntity>> get() = runtime.memories
     val commandLogs: StateFlow<List<CommandLogEntity>> get() = runtime.commandLogs
+    val cloudSyncStatus: StateFlow<String> get() = runtime.cloudSyncStatus
+    val cloudSyncError: StateFlow<String?> get() = runtime.cloudSyncError
     val uiState: StateFlow<JarvisUiState> get() = runtime.uiState
 
     init {
         runtime.restoreBackgroundServiceIfEnabled()
     }
 
+    fun attachUser(uid: String) = runtime.attachUser(uid)
+    fun detachUser() = runtime.detachUser()
     fun refreshTelemetry() = runtime.refreshTelemetry()
     fun clearStatusToast() = runtime.clearStatusToast()
     fun setLanguage(language: AssistantLanguage) = runtime.setLanguage(language)

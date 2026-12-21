@@ -38,14 +38,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,12 +58,23 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
 import com.example.data.local.AssistantLanguage
 import com.example.ui.JarvisViewModel
+import com.example.ui.auth.AuthScreen
+import com.example.ui.auth.signOutFromFirebase
 import com.example.ui.screens.CapCutStudioScreen
 import com.example.ui.screens.ControlsScreen
 import com.example.ui.screens.CoreScreen
 import com.example.ui.screens.MemoryPrivacyScreen
 import com.example.ui.theme.JarvisTheme
 import com.example.voice.VoiceStatus
+import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOf
 
 enum class JarvisTab(
     val route: String,
@@ -82,20 +97,64 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             JarvisTheme {
-                JarvisAppRoot()
+                val context = LocalContext.current
+                val credentialManager = remember(context) { CredentialManager.create(context) }
+                val appScope = rememberCoroutineScope()
+                val firebaseReady = remember { FirebaseApp.getApps(context).isNotEmpty() }
+                val currentUser by remember(firebaseReady) {
+                    if (firebaseReady) authStateFlow() else flowOf(null)
+                }.collectAsStateWithLifecycle(
+                    initialValue = if (firebaseReady) Firebase.auth.currentUser else null
+                )
+
+                val activeUser = currentUser
+                if (activeUser == null) {
+                    AuthScreen(onAuthSuccess = {})
+                } else {
+                    key(activeUser.uid) {
+                        val vm: JarvisViewModel = viewModel(key = activeUser.uid)
+                        LaunchedEffect(activeUser.uid) {
+                            vm.attachUser(activeUser.uid)
+                        }
+                        JarvisAppRoot(
+                            viewModel = vm,
+                            userEmail = activeUser.email.orEmpty(),
+                            userDisplayName = activeUser.displayName.orEmpty(),
+                            onSignOut = {
+                                signOutFromFirebase(
+                                    credentialManager = credentialManager,
+                                    scope = appScope,
+                                    onBeforeSignOut = { vm.detachUser() }
+                                )
+                            }
+                        )
+                    }
+                }
             }
         }
+    }
+
+    private fun authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+        val auth = Firebase.auth
+        val listener = FirebaseAuth.AuthStateListener { trySend(it.currentUser) }
+        auth.addAuthStateListener(listener)
+        awaitClose { auth.removeAuthStateListener(listener) }
     }
 }
 
 @Composable
 fun JarvisAppRoot(
-    viewModel: JarvisViewModel = viewModel()
+    viewModel: JarvisViewModel = viewModel(),
+    userEmail: String = "",
+    userDisplayName: String = "",
+    onSignOut: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val preferences by viewModel.userPreferences.collectAsStateWithLifecycle()
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val commandLogs by viewModel.commandLogs.collectAsStateWithLifecycle()
+    val cloudSyncStatus by viewModel.cloudSyncStatus.collectAsStateWithLifecycle()
+    val cloudSyncError by viewModel.cloudSyncError.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(JarvisTab.CORE) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -324,7 +383,12 @@ fun JarvisAppRoot(
                         onConciseRepliesChange = viewModel::setConciseReplies,
                         onSaveMemory = viewModel::saveManualMemory,
                         onDeleteMemory = viewModel::deleteMemory,
-                        onClearAllMemories = viewModel::clearAllMemories
+                        onClearAllMemories = viewModel::clearAllMemories,
+                        userEmail = userEmail,
+                        userDisplayName = userDisplayName,
+                        cloudSyncStatus = cloudSyncStatus,
+                        cloudSyncError = cloudSyncError,
+                        onSignOut = onSignOut
                     )
                 }
             }

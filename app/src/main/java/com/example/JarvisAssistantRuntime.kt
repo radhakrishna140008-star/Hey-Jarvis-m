@@ -11,6 +11,7 @@ import com.example.automation.ContactMatch
 import com.example.automation.DeviceController
 import com.example.automation.DeviceTelemetry
 import com.example.automation.JarvisAccessibilityService
+import com.example.data.cloud.JarvisCloudRepository
 import com.example.data.local.AssistantLanguage
 import com.example.data.local.CommandLogEntity
 import com.example.data.local.ExecutionStatus
@@ -29,15 +30,20 @@ import com.example.ui.PendingConfirmation
 import com.example.voice.VoiceController
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
+import com.google.firebase.firestore.FirebaseFirestoreException
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -57,10 +63,24 @@ class JarvisAssistantRuntime private constructor(context: Context) {
     private val memoryDao = db.memoryDao()
     private val commandLogDao = db.commandLogDao()
     private val prefsRepo = PreferencesRepository(appContext)
+    private val cloudRepo: JarvisCloudRepository by lazy { JarvisCloudRepository(appContext) }
     val deviceController = DeviceController(appContext)
     private val aiEngine = JarvisAiEngine(appContext)
 
     private val chatHistory = mutableListOf<Content>()
+    private val cloudMemoryIdMap = ConcurrentHashMap<Long, String>()
+
+    private val _activeUserId = MutableStateFlow<String?>(null)
+    private val _cloudMemories = MutableStateFlow<List<MemoryEntity>>(emptyList())
+    private val _cloudCommandLogs = MutableStateFlow<List<CommandLogEntity>>(emptyList())
+    private val _cloudSyncStatus = MutableStateFlow("Idle")
+    val cloudSyncStatus: StateFlow<String> = _cloudSyncStatus.asStateFlow()
+    private val _cloudSyncError = MutableStateFlow<String?>(null)
+    val cloudSyncError: StateFlow<String?> = _cloudSyncError.asStateFlow()
+
+    private var prefsListenerJob: Job? = null
+    private var memoriesListenerJob: Job? = null
+    private var logsListenerJob: Job? = null
 
     val userPreferences: StateFlow<JarvisUserPreferences> = prefsRepo.preferencesFlow.stateIn(
         scope = runtimeScope,
@@ -68,13 +88,27 @@ class JarvisAssistantRuntime private constructor(context: Context) {
         initialValue = JarvisUserPreferences()
     )
 
-    val memories: StateFlow<List<MemoryEntity>> = memoryDao.observeAllMemories().stateIn(
+    private val localMemories: Flow<List<MemoryEntity>> = memoryDao.observeAllMemories()
+    val memories: StateFlow<List<MemoryEntity>> = combine(
+        _activeUserId,
+        _cloudMemories,
+        localMemories
+    ) { uid, cloud, local ->
+        if (uid != null) cloud else local
+    }.stateIn(
         scope = runtimeScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
     )
 
-    val commandLogs: StateFlow<List<CommandLogEntity>> = commandLogDao.observeRecentLogs().stateIn(
+    private val localCommandLogs: Flow<List<CommandLogEntity>> = commandLogDao.observeRecentLogs()
+    val commandLogs: StateFlow<List<CommandLogEntity>> = combine(
+        _activeUserId,
+        _cloudCommandLogs,
+        localCommandLogs
+    ) { uid, cloud, local ->
+        if (uid != null) cloud else local
+    }.stateIn(
         scope = runtimeScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
@@ -173,38 +207,209 @@ class JarvisAssistantRuntime private constructor(context: Context) {
         _uiState.update { it.copy(statusToast = null) }
     }
 
+    private fun stableDocId(docId: String): Long {
+        var hash = 1125899906842597L
+        for (ch in docId) {
+            hash = 31L * hash + ch.code
+        }
+        return (hash and Long.MAX_VALUE).let { if (it == 0L) 1L else it }
+    }
+
+    private fun handleListenerFailure(uid: String, error: Throwable, fallbackMessage: String) {
+        val fsError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (fsError == null && error is CancellationException) throw error
+        if (_activeUserId.value != uid) return
+        _cloudSyncStatus.value = "Sync issue"
+        _cloudSyncError.value = fsError?.message ?: error.localizedMessage ?: fallbackMessage
+    }
+
+    fun attachUser(uid: String) {
+        if (uid.isBlank()) return
+        if (_activeUserId.value == uid && prefsListenerJob?.isActive == true) return
+        detachUser()
+
+        _activeUserId.value = uid
+        _cloudSyncStatus.value = "Syncing..."
+        _cloudSyncError.value = null
+        _uiState.update {
+            it.copy(
+                conversation = listOf(
+                    ConversationEntry(
+                        isUser = false,
+                        text = "Namaste! Main aapki dost aur AI assistant hoon. Aap mujhse apni feelings share kar sakte hain ya koi bhi command de sakte hain!",
+                        statusBadge = "READY"
+                    )
+                ),
+                pendingConfirmation = null,
+                processingState = AiProcessingState.Idle
+            )
+        }
+
+        prefsListenerJob = runtimeScope.launch {
+            cloudRepo.observePreferences(uid)
+                .catch { error ->
+                    handleListenerFailure(uid, error, "Unable to sync preferences.")
+                }
+                .collect { remote ->
+                    if (_activeUserId.value != uid) return@collect
+                    if (remote == null) {
+                        val seedResult = cloudRepo.upsertPreferences(userPreferences.value)
+                        seedResult.onFailure { err ->
+                            if (_activeUserId.value == uid) {
+                                _cloudSyncStatus.value = "Sync issue"
+                                _cloudSyncError.value = err.localizedMessage ?: "Failed to initialize cloud preferences."
+                            }
+                        }
+                    } else {
+                        val local = userPreferences.value
+                        val remoteLang = JarvisCloudRepository.safeLanguage(remote.language)
+                        val remotePersona = JarvisCloudRepository.safePersona(remote.voicePersona)
+                        val differs = local.assistantName != remote.assistantName ||
+                            local.userAddressName != remote.userAddressName ||
+                            local.language != remoteLang ||
+                            local.voicePersona != remotePersona ||
+                            local.hdHumanVoiceEnabled != remote.hdHumanVoiceEnabled ||
+                            local.friendlyCompanionMode != remote.friendlyCompanionMode ||
+                            local.conciseReplies != remote.conciseReplies
+                        if (differs) {
+                            prefsRepo.applySyncedPreferences(
+                                assistantName = remote.assistantName,
+                                userAddressName = remote.userAddressName,
+                                language = remoteLang,
+                                voicePersona = remotePersona,
+                                hdHumanVoiceEnabled = remote.hdHumanVoiceEnabled,
+                                friendlyCompanionMode = remote.friendlyCompanionMode,
+                                conciseReplies = remote.conciseReplies
+                            )
+                        }
+                    }
+                    if (_cloudSyncError.value == null) {
+                        _cloudSyncStatus.value = "Synced"
+                    }
+                }
+        }
+
+        memoriesListenerJob = runtimeScope.launch {
+            cloudRepo.observeMemories(uid)
+                .catch { error ->
+                    handleListenerFailure(uid, error, "Unable to sync memories.")
+                }
+                .collect { items ->
+                    if (_activeUserId.value != uid) return@collect
+                    cloudMemoryIdMap.clear()
+                    val mapped = items.map { mem ->
+                        val localId = stableDocId(mem.id)
+                        cloudMemoryIdMap[localId] = mem.id
+                        MemoryEntity(
+                            id = localId,
+                            category = mem.category,
+                            title = mem.title,
+                            content = mem.content,
+                            createdAt = mem.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                        )
+                    }
+                    _cloudMemories.value = mapped
+                    if (_cloudSyncError.value == null) {
+                        _cloudSyncStatus.value = "Synced"
+                    }
+                }
+        }
+
+        logsListenerJob = runtimeScope.launch {
+            cloudRepo.observeCommandLogs(uid)
+                .catch { error ->
+                    handleListenerFailure(uid, error, "Unable to sync command history.")
+                }
+                .collect { items ->
+                    if (_activeUserId.value != uid) return@collect
+                    val mapped = items.map { log ->
+                        CommandLogEntity(
+                            id = stableDocId(log.id),
+                            userUtterance = log.userUtterance,
+                            jarvisReply = log.jarvisReply,
+                            stepsSummary = log.stepsSummary,
+                            status = log.status,
+                            timestamp = log.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                        )
+                    }
+                    _cloudCommandLogs.value = mapped
+                }
+        }
+    }
+
+    fun detachUser() {
+        prefsListenerJob?.cancel()
+        prefsListenerJob = null
+        memoriesListenerJob?.cancel()
+        memoriesListenerJob = null
+        logsListenerJob?.cancel()
+        logsListenerJob = null
+        _activeUserId.value = null
+        _cloudMemories.value = emptyList()
+        _cloudCommandLogs.value = emptyList()
+        cloudMemoryIdMap.clear()
+        chatHistory.clear()
+        _cloudSyncStatus.value = "Signed out"
+        _cloudSyncError.value = null
+    }
+
+    private suspend fun mirrorPreferencesToCloud(updated: JarvisUserPreferences) {
+        if (_activeUserId.value == null) return
+        val result = cloudRepo.upsertPreferences(updated)
+        result.onSuccess {
+            _cloudSyncStatus.value = "Synced"
+            _cloudSyncError.value = null
+        }.onFailure { err ->
+            _cloudSyncStatus.value = "Sync issue"
+            _cloudSyncError.value = err.localizedMessage ?: "Failed to sync preferences."
+        }
+    }
+
     fun setLanguage(language: AssistantLanguage) {
         runtimeScope.launch {
+            val updated = userPreferences.value.copy(language = language)
             prefsRepo.setLanguage(language)
+            mirrorPreferencesToCloud(updated)
             _uiState.update { it.copy(statusToast = "Language switched to ${language.displayName}, ${callerName()}.") }
         }
     }
 
     fun setAssistantName(name: String) {
         runtimeScope.launch {
-            prefsRepo.setAssistantName(name)
-            _uiState.update { it.copy(statusToast = "Assistant name updated to ${name.trim().ifBlank { "JARVIS" }}.") }
+            val clean = name.trim().ifBlank { "JARVIS" }
+            val updated = userPreferences.value.copy(assistantName = clean)
+            prefsRepo.setAssistantName(clean)
+            mirrorPreferencesToCloud(updated)
+            _uiState.update { it.copy(statusToast = "Assistant name updated to $clean.") }
         }
     }
 
     fun setUserAddressName(name: String) {
         runtimeScope.launch {
             val clean = name.trim().ifBlank { "Sir" }
+            val updated = userPreferences.value.copy(userAddressName = clean)
             prefsRepo.setUserAddressName(clean)
+            mirrorPreferencesToCloud(updated)
             _uiState.update { it.copy(statusToast = "I will call you $clean from now on!") }
         }
     }
 
     fun setVoicePersona(persona: IndianGirlVoicePersona) {
         runtimeScope.launch {
+            val updated = userPreferences.value.copy(voicePersona = persona)
             prefsRepo.setVoicePersona(persona)
+            mirrorPreferencesToCloud(updated)
             _uiState.update { it.copy(statusToast = "Voice changed to ${persona.displayName} (${persona.subtitle}).") }
         }
     }
 
     fun setHdHumanVoiceEnabled(enabled: Boolean) {
         runtimeScope.launch {
+            val updated = userPreferences.value.copy(hdHumanVoiceEnabled = enabled)
             prefsRepo.setHdHumanVoiceEnabled(enabled)
+            mirrorPreferencesToCloud(updated)
             _uiState.update {
                 it.copy(
                     statusToast = if (enabled) "Pure Human Indian Voice (HD) enabled." else "Fast Device Voice enabled."
@@ -215,7 +420,9 @@ class JarvisAssistantRuntime private constructor(context: Context) {
 
     fun setFriendlyCompanionMode(enabled: Boolean) {
         runtimeScope.launch {
+            val updated = userPreferences.value.copy(friendlyCompanionMode = enabled)
             prefsRepo.setFriendlyCompanionMode(enabled)
+            mirrorPreferencesToCloud(updated)
             _uiState.update {
                 it.copy(
                     statusToast = if (enabled) {
@@ -288,7 +495,11 @@ class JarvisAssistantRuntime private constructor(context: Context) {
     }
 
     fun setConciseReplies(enabled: Boolean) {
-        runtimeScope.launch { prefsRepo.setConciseReplies(enabled) }
+        runtimeScope.launch {
+            val updated = userPreferences.value.copy(conciseReplies = enabled)
+            prefsRepo.setConciseReplies(enabled)
+            mirrorPreferencesToCloud(updated)
+        }
     }
 
     fun saveManualMemory(category: MemoryCategory, title: String, contentText: String) {
@@ -299,29 +510,69 @@ class JarvisAssistantRuntime private constructor(context: Context) {
             }
             return
         }
+        val cleanTitle = title.ifBlank { category.label }
+        val cleanContent = contentText.trim()
         runtimeScope.launch {
-            memoryDao.insertMemory(
-                MemoryEntity(
-                    category = category.name,
-                    title = title.ifBlank { category.label },
-                    content = contentText.trim()
+            if (_activeUserId.value != null) {
+                val result = cloudRepo.addMemory(category, cleanTitle, cleanContent)
+                result.onSuccess {
+                    _cloudSyncStatus.value = "Synced"
+                    _cloudSyncError.value = null
+                    _uiState.update { it.copy(statusToast = "Saved to Cloud Memory, ${callerName()}.") }
+                }.onFailure { err ->
+                    _cloudSyncStatus.value = "Sync issue"
+                    _cloudSyncError.value = err.localizedMessage ?: "Failed to save memory."
+                    _uiState.update { it.copy(statusToast = "Cloud save failed: ${err.localizedMessage ?: "try again"}") }
+                }
+            } else {
+                memoryDao.insertMemory(
+                    MemoryEntity(
+                        category = category.name,
+                        title = cleanTitle,
+                        content = cleanContent
+                    )
                 )
-            )
-            _uiState.update { it.copy(statusToast = "Saved to Memory, ${callerName()}.") }
+                _uiState.update { it.copy(statusToast = "Saved to Memory, ${callerName()}.") }
+            }
         }
     }
 
     fun deleteMemory(id: Long) {
         runtimeScope.launch {
-            memoryDao.deleteMemoryById(id)
-            _uiState.update { it.copy(statusToast = "Memory entry removed, ${callerName()}.") }
+            if (_activeUserId.value != null) {
+                val cloudId = cloudMemoryIdMap[id]
+                if (cloudId != null) {
+                    val result = cloudRepo.deleteMemory(cloudId)
+                    result.onSuccess {
+                        _uiState.update { it.copy(statusToast = "Memory entry removed, ${callerName()}.") }
+                    }.onFailure { err ->
+                        _cloudSyncStatus.value = "Sync issue"
+                        _cloudSyncError.value = err.localizedMessage ?: "Failed to delete memory."
+                        _uiState.update { it.copy(statusToast = "Delete failed: ${err.localizedMessage ?: "try again"}") }
+                    }
+                }
+            } else {
+                memoryDao.deleteMemoryById(id)
+                _uiState.update { it.copy(statusToast = "Memory entry removed, ${callerName()}.") }
+            }
         }
     }
 
     fun clearAllMemories() {
         runtimeScope.launch {
-            memoryDao.clearAllMemories()
-            _uiState.update { it.copy(statusToast = "All saved preferences cleared, ${callerName()}.") }
+            if (_activeUserId.value != null) {
+                val result = cloudRepo.clearAllMemories()
+                result.onSuccess {
+                    _uiState.update { it.copy(statusToast = "All saved preferences cleared, ${callerName()}.") }
+                }.onFailure { err ->
+                    _cloudSyncStatus.value = "Sync issue"
+                    _cloudSyncError.value = err.localizedMessage ?: "Failed to clear memories."
+                    _uiState.update { it.copy(statusToast = "Clear failed: ${err.localizedMessage ?: "try again"}") }
+                }
+            } else {
+                memoryDao.clearAllMemories()
+                _uiState.update { it.copy(statusToast = "All saved preferences cleared, ${callerName()}.") }
+            }
         }
     }
 
@@ -359,7 +610,11 @@ class JarvisAssistantRuntime private constructor(context: Context) {
             try {
                 val prefs = userPreferences.value
                 val telemetry = deviceController.readTelemetry()
-                val savedMemories = memoryDao.getAllMemoriesOnce()
+                val savedMemories = if (_activeUserId.value != null) {
+                    _cloudMemories.value
+                } else {
+                    memoryDao.getAllMemoriesOnce()
+                }
 
                 val plan = aiEngine.planCommand(
                     utterance = command,
@@ -688,18 +943,31 @@ class JarvisAssistantRuntime private constructor(context: Context) {
                     ActionExecutionResult(false, "Blocked saving sensitive credential information.")
                 } else {
                     val cat = MemoryCategory.entries.firstOrNull { it.name == step.memoryCategory } ?: MemoryCategory.GENERAL
-                    memoryDao.insertMemory(
-                        MemoryEntity(
-                            category = cat.name,
-                            title = step.target.ifBlank { cat.label },
-                            content = contentToSave
+                    val memTitle = step.target.ifBlank { cat.label }
+                    if (_activeUserId.value != null) {
+                        val res = cloudRepo.addMemory(cat, memTitle, contentToSave)
+                        if (res.isSuccess) {
+                            ActionExecutionResult(true, "Yaad rakh liya in ${cat.label}: \"$contentToSave\", ${callerName()}.")
+                        } else {
+                            val msg = res.exceptionOrNull()?.localizedMessage ?: "Cloud save error."
+                            _cloudSyncStatus.value = "Sync issue"
+                            _cloudSyncError.value = msg
+                            ActionExecutionResult(false, "Could not save memory to cloud: $msg")
+                        }
+                    } else {
+                        memoryDao.insertMemory(
+                            MemoryEntity(
+                                category = cat.name,
+                                title = memTitle,
+                                content = contentToSave
+                            )
                         )
-                    )
-                    ActionExecutionResult(true, "Yaad rakh liya in ${cat.label}: \"$contentToSave\", ${callerName()}.")
+                        ActionExecutionResult(true, "Yaad rakh liya in ${cat.label}: \"$contentToSave\", ${callerName()}.")
+                    }
                 }
             }
             "RECALL_MEMORY" -> {
-                val all = memoryDao.getAllMemoriesOnce()
+                val all = if (_activeUserId.value != null) _cloudMemories.value else memoryDao.getAllMemoriesOnce()
                 if (all.isEmpty()) {
                     ActionExecutionResult(true, "${callerName()}, abhi tak aapne koi personal preference save nahi ki hai.")
                 } else {
@@ -708,14 +976,28 @@ class JarvisAssistantRuntime private constructor(context: Context) {
                 }
             }
             "DELETE_MEMORY" -> {
-                val all = memoryDao.getAllMemoriesOnce()
+                val all = if (_activeUserId.value != null) _cloudMemories.value else memoryDao.getAllMemoriesOnce()
                 val query = step.queryOrText.ifBlank { step.target }.lowercase()
                 val match = all.firstOrNull {
                     it.title.lowercase().contains(query) || it.content.lowercase().contains(query)
                 }
                 if (match != null) {
-                    memoryDao.deleteMemoryById(match.id)
-                    ActionExecutionResult(true, "Memory '${match.title}' hata di, ${callerName()}.")
+                    if (_activeUserId.value != null) {
+                        val cloudId = cloudMemoryIdMap[match.id]
+                        if (cloudId != null) {
+                            val res = cloudRepo.deleteMemory(cloudId)
+                            if (res.isSuccess) {
+                                ActionExecutionResult(true, "Memory '${match.title}' hata di, ${callerName()}.")
+                            } else {
+                                ActionExecutionResult(false, "Cloud se memory delete nahi ho payi.")
+                            }
+                        } else {
+                            ActionExecutionResult(false, "${callerName()}, '$query' se match karti hui koi memory nahi mili.")
+                        }
+                    } else {
+                        memoryDao.deleteMemoryById(match.id)
+                        ActionExecutionResult(true, "Memory '${match.title}' hata di, ${callerName()}.")
+                    }
                 } else {
                     ActionExecutionResult(false, "${callerName()}, '$query' se match karti hui koi memory nahi mili.")
                 }
@@ -750,14 +1032,27 @@ class JarvisAssistantRuntime private constructor(context: Context) {
         stepsSummary: String,
         status: ExecutionStatus
     ) {
-        commandLogDao.insertLog(
-            CommandLogEntity(
-                userUtterance = utterance,
-                jarvisReply = reply,
+        if (_activeUserId.value != null) {
+            val res = cloudRepo.addCommandLog(
+                utterance = utterance,
+                reply = reply,
                 stepsSummary = stepsSummary,
                 status = status.name
             )
-        )
+            res.onFailure { err ->
+                _cloudSyncError.value = err.localizedMessage ?: "Failed to save command log."
+                _cloudSyncStatus.value = "Sync issue"
+            }
+        } else {
+            commandLogDao.insertLog(
+                CommandLogEntity(
+                    userUtterance = utterance,
+                    jarvisReply = reply,
+                    stepsSummary = stepsSummary,
+                    status = status.name
+                )
+            )
+        }
     }
 
     companion object {

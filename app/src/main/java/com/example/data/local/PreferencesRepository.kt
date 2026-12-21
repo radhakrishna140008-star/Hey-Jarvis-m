@@ -129,4 +129,24 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setConciseReplies(enabled: Boolean) {
         context.jarvisDataStore.edit { it[Keys.CONCISE_REPLIES] = enabled }
     }
+
+    suspend fun applySyncedPreferences(
+        assistantName: String,
+        userAddressName: String,
+        language: AssistantLanguage,
+        voicePersona: IndianGirlVoicePersona,
+        hdHumanVoiceEnabled: Boolean,
+        friendlyCompanionMode: Boolean,
+        conciseReplies: Boolean
+    ) {
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.ASSISTANT_NAME] = assistantName.trim().ifBlank { "JARVIS" }
+            prefs[Keys.USER_ADDRESS_NAME] = userAddressName.trim().ifBlank { "Sir" }
+            prefs[Keys.LANGUAGE] = language.name
+            prefs[Keys.VOICE_PERSONA] = voicePersona.name
+            prefs[Keys.HD_HUMAN_VOICE] = hdHumanVoiceEnabled
+            prefs[Keys.FRIENDLY_COMPANION] = friendlyCompanionMode
+            prefs[Keys.CONCISE_REPLIES] = conciseReplies
+        }
+    }
 }

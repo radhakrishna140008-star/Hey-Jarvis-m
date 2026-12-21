@@ -1,0 +1,164 @@
+{
+  "entities": {
+    "UserPreference": {
+      "title": "UserPreference",
+      "description": "Per-user synced JARVIS identity, voice, and companion preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "assistantName": {
+          "type": "string",
+          "description": "Custom wake/display name for the assistant (1-40 chars)."
+        },
+        "userAddressName": {
+          "type": "string",
+          "description": "How the assistant addresses the user (1-40 chars)."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["HINGLISH", "ENGLISH", "HINDI"],
+          "description": "Preferred spoken/reply language."
+        },
+        "voicePersona": {
+          "type": "string",
+          "enum": ["AANYA", "TARA", "MEERA", "DIYA"],
+          "description": "Preferred Indian girl human voice persona."
+        },
+        "hdHumanVoiceEnabled": {
+          "type": "boolean",
+          "description": "Whether Gemini HD human speech synthesis is enabled."
+        },
+        "friendlyCompanionMode": {
+          "type": "boolean",
+          "description": "Whether emotional & friendly companion mode is active."
+        },
+        "conciseReplies": {
+          "type": "boolean",
+          "description": "Whether concise spoken replies are preferred."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp; client submits FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp; client submits FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "assistantName",
+        "userAddressName",
+        "language",
+        "voicePersona",
+        "hdHumanVoiceEnabled",
+        "friendlyCompanionMode",
+        "conciseReplies",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudMemory": {
+      "title": "CloudMemory",
+      "description": "User-approved personal preference memory synced securely to Firestore (never credentials/OTPs/PINs).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["LANGUAGE", "STYLE", "APPS", "ROUTINES", "DEVICE", "PROJECTS", "EDITING", "GENERAL"],
+          "description": "Memory category enum name."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short label for the saved preference (1-120 chars)."
+        },
+        "content": {
+          "type": "string",
+          "description": "Preference content (1-1000 chars)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp; client submits FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp; client submits FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "category",
+        "title",
+        "content",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudCommandLog": {
+      "title": "CloudCommandLog",
+      "description": "Per-user execution audit trail entry synced across sessions.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "userUtterance": {
+          "type": "string",
+          "description": "Command or message spoken/typed by the user (1-1000 chars)."
+        },
+        "jarvisReply": {
+          "type": "string",
+          "description": "Assistant reply shown/spoken to the user (1-2000 chars)."
+        },
+        "stepsSummary": {
+          "type": "string",
+          "description": "Compact execution step summary (0-500 chars)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["SUCCESS", "PARTIAL", "AWAITING_CONFIRMATION", "GUIDANCE_ONLY", "BLOCKED", "FAILED"],
+          "description": "Execution outcome status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp; client submits FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "userUtterance",
+        "jarvisReply",
+        "stepsSummary",
+        "status",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserPreference" },
+      "description": "Private user-scoped preferences profile document."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "CloudMemory" },
+      "description": "Private user-scoped approved memory vault entries."
+    },
+    "/users/{userId}/commandLogs/{logId}": {
+      "schema": { "$ref": "CloudCommandLog" },
+      "description": "Private user-scoped command execution audit log."
+    }
+  }
+}
