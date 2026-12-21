@@ -51,33 +51,85 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, sys
+          import base64, json, os, re, sys
 
           path = "app/google-services.json"
+
+          def parse_json_candidate(text):
+              cleaned = text.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
+              # Strip wrapping markdown code fences if accidentally pasted
+              fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, re.DOTALL | re.IGNORECASE)
+              if fence:
+                  cleaned = fence.group(1).strip()
+              try:
+                  return cleaned, json.loads(cleaned)
+              except Exception:
+                  pass
+              # Fallback: extract outermost JSON object if extra text surrounded it
+              start = cleaned.find("{")
+              end = cleaned.rfind("}")
+              if start != -1 and end > start:
+                  snippet = cleaned[start:end + 1]
+                  try:
+                      return snippet, json.loads(snippet)
+                  except Exception:
+                      pass
+              return None, None
+
           if os.path.isfile(path):
-              raw = open(path, "r", encoding="utf-8").read()
+              raw = open(path, "r", encoding="utf-8-sig").read()
+              cleaned_raw, data = parse_json_candidate(raw)
+              if data is None:
+                  print("::error::app/google-services.json exists in the repo but contains invalid JSON.")
+                  sys.exit(1)
+              raw = cleaned_raw
           else:
-              secret = os.environ.get("GOOGLE_SERVICES_JSON", "").strip()
+              secret = os.environ.get("GOOGLE_SERVICES_JSON", "")
+              secret = secret.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
               if not secret:
                   print("::error::app/google-services.json is missing and GitHub Secret GOOGLE_SERVICES_JSON is empty.")
                   sys.exit(1)
-              if secret.startswith("{"):
-                  raw = secret
-              else:
-                  try:
-                      compact = "".join(secret.split())
-                      raw = base64.b64decode(compact).decode("utf-8")
-                  except Exception as exc:
-                      print(f"::error::GOOGLE_SERVICES_JSON secret is neither valid JSON nor valid base64: {exc}")
-                      sys.exit(1)
+
+              raw, data = parse_json_candidate(secret)
+              if data is None:
+                  # Try strict base64 decoding (supporting UTF-8, UTF-8-SIG, UTF-16)
+                  compact = "".join(secret.split())
+                  # Normalize missing padding if needed
+                  padded = compact + ("=" * ((4 - len(compact) % 4) % 4))
+                  decoded_bytes = None
+                  for decoder in (
+                      lambda s: base64.b64decode(s, validate=True),
+                      lambda s: base64.urlsafe_b64decode(s),
+                  ):
+                      try:
+                          decoded_bytes = decoder(padded)
+                          break
+                      except Exception:
+                          continue
+                  if decoded_bytes is not None:
+                      for enc in ("utf-8-sig", "utf-16", "utf-16-le", "utf-16-be"):
+                          try:
+                              decoded_text = decoded_bytes.decode(enc)
+                              raw, data = parse_json_candidate(decoded_text)
+                              if data is not None:
+                                  break
+                          except Exception:
+                              continue
+
+              if data is None:
+                  has_braces = ("{" in secret and "}" in secret)
+                  has_project_info = ("project_info" in secret)
+                  print(
+                      f"::error::GOOGLE_SERVICES_JSON secret is not valid google-services.json content "
+                      f"(length={len(secret)}, has_braces={has_braces}, has_project_info={has_project_info}). "
+                      f"Copy the ENTIRE contents of app/google-services.json from AI Studio (starting with '{{' "
+                      f"and ending with '}}') and paste it into GitHub -> Settings -> Secrets and variables -> "
+                      f"Actions -> GOOGLE_SERVICES_JSON -> Update secret."
+                  )
+                  sys.exit(1)
+
               with open(path, "w", encoding="utf-8") as f:
                   f.write(raw)
-
-          try:
-              data = json.loads(raw)
-          except Exception as exc:
-              print(f"::error::app/google-services.json contains invalid JSON: {exc}")
-              sys.exit(1)
 
           if "project_info" not in data or "client" not in data:
               print("::error::app/google-services.json is missing required 'project_info' or 'client' fields.")
