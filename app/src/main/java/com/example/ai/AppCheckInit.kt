@@ -17,21 +17,28 @@ private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_S
 private const val DEBUG_TOKEN_FROM_INTENT_KEY = "jarvis_debug_token_from_intent"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+@Volatile
+var appCheckProviderLabel: String = "unconfigured"
+    private set
+
 private fun installRecaptchaProvider(context: Context): Boolean {
     val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
     if (resId == 0) {
         Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+        appCheckProviderLabel = "reCAPTCHA (missing key)"
         return false
     }
     val siteKey = context.getString(resId)
     if (siteKey.isBlank()) {
         Log.e(TAG, "recaptcha_site_key resource string is blank.")
+        appCheckProviderLabel = "reCAPTCHA (blank key)"
         return false
     }
     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
     )
-    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+    appCheckProviderLabel = if (BuildConfig.DEBUG) "reCAPTCHA (debug build)" else "reCAPTCHA (release build)"
+    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed ($appCheckProviderLabel).")
     return true
 }
 
@@ -60,11 +67,13 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     DebugAppCheckProviderFactory.getInstance()
                 )
+                appCheckProviderLabel = "Debug (intent token)"
                 Log.d(TAG, "App Check debug secret configured and DebugAppCheckProviderFactory installed.")
             } else if (hasTrustedToken) {
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     DebugAppCheckProviderFactory.getInstance()
                 )
+                appCheckProviderLabel = "Debug (saved intent token)"
                 Log.d(TAG, "Using trusted persisted debug secret with DebugAppCheckProviderFactory.")
             } else {
                 // Sideloaded debug APK on a real phone has no emulator debug token extra;
@@ -77,6 +86,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                         DebugAppCheckProviderFactory.getInstance()
                     )
+                    appCheckProviderLabel = "Debug (no token)"
                     Log.w(TAG, "DebugAppCheckProviderFactory installed without a registered token.")
                 }
             }
@@ -84,6 +94,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             installRecaptchaProvider(context)
         }
     } catch (e: Exception) {
+        appCheckProviderLabel = "init error: ${e.javaClass.simpleName}"
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }

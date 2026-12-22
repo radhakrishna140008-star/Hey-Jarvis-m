@@ -646,7 +646,12 @@ class JarvisAssistantRuntime private constructor(context: Context) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI planning failed", e)
-                val errMsg = e.localizedMessage ?: "AI planning failed."
+                val rawErr = e.localizedMessage ?: "AI planning failed."
+                val errMsg = if (rawErr.contains("app check", ignoreCase = true)) {
+                    "$rawErr [AppCheck: ${com.example.ai.appCheckProviderLabel}]"
+                } else {
+                    rawErr
+                }
                 _uiState.update { it.copy(processingState = AiProcessingState.Error(errMsg)) }
                 appendMessage(
                     isUser = false,
