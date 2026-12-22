@@ -191,7 +191,7 @@ fun JarvisOrb(
                     painter = painterResource(id = R.drawable.jarvis_character_main),
                     contentDescription = "$assistantName character portrait",
                     contentScale = ContentScale.Crop,
-                    alignment = Alignment.TopCenter,
+                    alignment = androidx.compose.ui.BiasAlignment(0f, -0.18f),
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {

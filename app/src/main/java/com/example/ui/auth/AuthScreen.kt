@@ -314,7 +314,7 @@ fun AuthScreen(
             painter = painterResource(id = R.drawable.jarvis_character_main),
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            alignment = Alignment.TopCenter,
+            alignment = androidx.compose.ui.BiasAlignment(0f, -0.18f),
             alpha = 0.22f,
             modifier = Modifier.fillMaxSize()
         )
@@ -351,7 +351,7 @@ fun AuthScreen(
                     painter = painterResource(id = R.drawable.jarvis_character_main),
                     contentDescription = "JARVIS assistant portrait",
                     contentScale = ContentScale.Crop,
-                    alignment = Alignment.TopCenter,
+                    alignment = androidx.compose.ui.BiasAlignment(0f, -0.18f),
                     modifier = Modifier.fillMaxSize().clip(CircleShape)
                 )
             }
