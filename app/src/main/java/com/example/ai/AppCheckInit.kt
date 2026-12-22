@@ -98,3 +98,47 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
+
+fun saveCustomDebugToken(context: Context, rawToken: String): Boolean {
+    if (!BuildConfig.DEBUG) return false
+    val token = rawToken.trim()
+    if (token.isEmpty()) return false
+    return try {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        prefs.edit()
+            .putString(DEBUG_SECRET_KEY, token)
+            .putBoolean(DEBUG_TOKEN_FROM_INTENT_KEY, true)
+            .commit()
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to save custom debug token", e)
+        false
+    }
+}
+
+fun clearCustomDebugToken(context: Context): Boolean {
+    if (!BuildConfig.DEBUG) return false
+    return try {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        prefs.edit()
+            .remove(DEBUG_SECRET_KEY)
+            .putBoolean(DEBUG_TOKEN_FROM_INTENT_KEY, false)
+            .commit()
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to clear custom debug token", e)
+        false
+    }
+}

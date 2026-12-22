@@ -648,7 +648,8 @@ class JarvisAssistantRuntime private constructor(context: Context) {
                 Log.e(TAG, "AI planning failed", e)
                 val rawErr = e.localizedMessage ?: "AI planning failed."
                 val errMsg = if (rawErr.contains("app check", ignoreCase = true)) {
-                    "$rawErr [AppCheck: ${com.example.ai.appCheckProviderLabel}]"
+                    val hint = if (BuildConfig.DEBUG) " Open Memory tab → Fix Token." else ""
+                    "$rawErr [AppCheck: ${com.example.ai.appCheckProviderLabel}]$hint"
                 } else {
                     rawErr
                 }

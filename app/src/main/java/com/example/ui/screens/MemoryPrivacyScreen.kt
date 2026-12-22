@@ -56,6 +56,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.platform.LocalContext
+import com.example.BuildConfig
+import com.example.ai.appCheckProviderLabel
+import com.example.ai.clearCustomDebugToken
+import com.example.ai.saveCustomDebugToken
 import com.example.data.local.AssistantLanguage
 import com.example.data.local.CommandLogEntity
 import com.example.data.local.IndianGirlVoicePersona
@@ -63,6 +75,7 @@ import com.example.data.local.JarvisUserPreferences
 import com.example.data.local.MemoryCategory
 import com.example.data.local.MemoryEntity
 import com.example.ui.theme.LocalJarvisColors
+import java.util.UUID
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -202,6 +215,122 @@ fun MemoryPrivacyScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = if (cloudSyncError == null) extraColors.verified else MaterialTheme.colorScheme.error
                         )
+                    }
+
+                    if (BuildConfig.DEBUG) {
+                        val context = LocalContext.current
+                        var debugTokenInput by remember { mutableStateOf("") }
+                        var showAppCheckTools by remember { mutableStateOf(false) }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Key,
+                                    contentDescription = null,
+                                    tint = extraColors.gold,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "App Check: $appCheckProviderLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(
+                                onClick = { showAppCheckTools = !showAppCheckTools },
+                                modifier = Modifier.testTag("toggle_debug_app_check_button")
+                            ) {
+                                Text(if (showAppCheckTools) "Hide" else "Fix Token")
+                            }
+                        }
+
+                        if (showAppCheckTools) {
+                            Text(
+                                text = "For sideloaded debug APKs: tap Generate & Copy, then add it under Firebase Console → App Check → Manage debug tokens → Add debug token, and restart JARVIS.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        val token = UUID.randomUUID().toString()
+                                        if (saveCustomDebugToken(context, token)) {
+                                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cb.setPrimaryClip(ClipData.newPlainText("Firebase Debug Token", token))
+                                            debugTokenInput = token
+                                            Toast.makeText(
+                                                context,
+                                                "Token saved & copied! Add it in Firebase App Check, then restart JARVIS.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("generate_debug_token_button")
+                                ) {
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Generate & Copy")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (clearCustomDebugToken(context)) {
+                                            debugTokenInput = ""
+                                            Toast.makeText(
+                                                context,
+                                                "Reset to reCAPTCHA. Close and reopen JARVIS.",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("reset_app_check_button")
+                                ) {
+                                    Text("Use reCAPTCHA")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = debugTokenInput,
+                                    onValueChange = { debugTokenInput = it },
+                                    placeholder = { Text("Paste debug token UUID") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("debug_token_input")
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Button(
+                                    onClick = {
+                                        if (saveCustomDebugToken(context, debugTokenInput)) {
+                                            Toast.makeText(
+                                                context,
+                                                "Saved! Force-close and reopen JARVIS.",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
+                                    enabled = debugTokenInput.isNotBlank(),
+                                    modifier = Modifier.testTag("save_debug_token_button")
+                                ) {
+                                    Text("Save")
+                                }
+                            }
+                        }
                     }
                 }
             }
