@@ -143,6 +143,29 @@ jobs:
               print(f"::error::google-services.json does not include package 'com.aistudio.jarvisassistant.vxkrmz'. Found: {pkgs}")
               sys.exit(1)
 
+          import subprocess
+          if os.path.isfile("debug.keystore"):
+              out = subprocess.check_output(
+                  ["keytool", "-list", "-v", "-keystore", "debug.keystore",
+                   "-alias", "androiddebugkey", "-storepass", "android", "-keypass", "android"],
+                  text=True, stderr=subprocess.STDOUT
+              )
+              sha1_line = next((l for l in out.splitlines() if "SHA1:" in l), "")
+              actual_sha1 = sha1_line.split("SHA1:", 1)[-1].strip().replace(":", "").lower() if sha1_line else ""
+              registered = []
+              for c in data.get("client", []):
+                  if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == "com.aistudio.jarvisassistant.vxkrmz":
+                      for oc in c.get("oauth_client", []):
+                          h = oc.get("android_info", {}).get("certificate_hash", "").replace(":", "").lower()
+                          if h:
+                              registered.append(h)
+              print(f"APK debug keystore SHA-1: {actual_sha1}")
+              if actual_sha1 and actual_sha1 not in registered:
+                  print(
+                      f"::warning::Google Sign-In SHA-1 mismatch! APK SHA-1 '{actual_sha1}' is not registered in "
+                      f"google-services.json ({registered}). Add this SHA-1 in Firebase Console for Google Sign-In to work."
+                  )
+
           print("Verified app/google-services.json successfully.")
           PY
 

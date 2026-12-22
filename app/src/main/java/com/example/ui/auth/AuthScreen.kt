@@ -1,9 +1,14 @@
 package com.example.ui.auth
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -24,11 +29,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,6 +60,8 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.example.ui.theme.LocalJarvisColors
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
@@ -60,8 +69,10 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -77,6 +88,69 @@ private tailrec fun Context?.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+private fun getAppSigningSha1(context: Context): String? {
+    return try {
+        val pm = context.packageManager
+        val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES
+            )
+            info.signingInfo?.let { signingInfo ->
+                if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+                else signingInfo.signingCertificateHistory
+            }?.firstOrNull()?.toByteArray()
+        } else {
+            @Suppress("DEPRECATION")
+            val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            @Suppress("DEPRECATION")
+            info.signatures?.firstOrNull()?.toByteArray()
+        } ?: return null
+        MessageDigest.getInstance("SHA-1").digest(certBytes)
+            .joinToString(":") { "%02X".format(it) }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun isConfigOrShaError(rawMessage: String): Boolean {
+    val lower = rawMessage.lowercase()
+    return listOf(
+        "28444", "developer console", "developer_error", "not set up",
+        "reauth", "signature", "sha-1", "sha1", "fingerprint",
+        "misconfigured", "configuration", "invalid client", "oauth",
+        "10:"
+    ).any { it in lower }
+}
+
+private fun formatSignInError(context: Context, error: Throwable): Pair<String, Boolean> {
+    val rawDetail = when (error) {
+        is GetCredentialException -> {
+            val msg = error.errorMessage?.toString().orEmpty().ifBlank { error.message.orEmpty() }
+            if (msg.isNotBlank()) "${error.type}: $msg" else error.type
+        }
+        else -> error.localizedMessage ?: error.message ?: "Sign in failed. Please try again."
+    }
+
+    if (error is NoCredentialException) {
+        return "No Google account found on this device. Please add a Google account in Android Settings and try again." to false
+    }
+
+    if (isConfigOrShaError(rawDetail)) {
+        val sha1 = getAppSigningSha1(context)
+        val msg = buildString {
+            append("Google Sign-In failed because this APK's signing key (SHA-1) is not registered in Firebase Console.")
+            if (!sha1.isNullOrBlank()) {
+                append("\nSHA-1: $sha1")
+            }
+            append("\n($rawDetail)")
+        }
+        return msg to true
+    }
+
+    return rawDetail to false
+}
+
 fun attemptAutoSignIn(
     context: Context,
     credentialManager: CredentialManager,
@@ -84,6 +158,10 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        onUnauthenticated()
+        return
+    }
     if (Firebase.auth.currentUser != null) {
         onAuthSuccess()
         return
@@ -129,18 +207,22 @@ fun onGoogleSignInClicked(
     context: Context,
     credentialManager: CredentialManager,
     onAuthSuccess: () -> Unit,
-    onAuthError: (String) -> Unit,
+    onAuthError: (String, Boolean) -> Unit,
     scope: CoroutineScope,
     onAuthCancelled: () -> Unit = {}
 ) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        onAuthError("Firebase is not initialized in this APK (missing google-services.json).", false)
+        return
+    }
     val activity = context.findActivity() ?: run {
-        onAuthError("Unable to launch Google Sign-In without an Activity context.")
+        onAuthError("Unable to launch Google Sign-In without an Activity context.", false)
         return
     }
     val clientId = try {
         context.getString(R.string.default_web_client_id)
     } catch (_: Exception) {
-        onAuthError("Google Sign-In configuration missing: default_web_client_id not found.")
+        onAuthError("Google Sign-In configuration missing: default_web_client_id not found in this APK.", false)
         return
     }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -156,16 +238,23 @@ fun onGoogleSignInClicked(
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
                 onAuthSuccess()
             } else {
-                onAuthError("Unexpected credential type received.")
+                onAuthError("Unexpected credential type received.", false)
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w(AUTH_TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            onAuthCancelled()
+            val detail = e.errorMessage?.toString().orEmpty().ifBlank { e.message.orEmpty() }
+            Log.w(AUTH_TAG, "Google Sign-In flow cancelled or dismissed: $detail", e)
+            if (isConfigOrShaError(detail)) {
+                val (msg, showSha) = formatSignInError(context, e)
+                onAuthError(msg, showSha)
+            } else {
+                onAuthCancelled()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(AUTH_TAG, "Google Sign-In failed", e)
-            onAuthError(e.localizedMessage ?: "Sign in failed. Please try again.")
+            val (msg, showSha) = formatSignInError(context, e)
+            onAuthError(msg, showSha)
         }
     }
 }
@@ -203,6 +292,8 @@ fun AuthScreen(
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var showCopySha1 by remember { mutableStateOf(false) }
+    val appSha1 = remember(context) { getAppSigningSha1(context) }
 
     LaunchedEffect(Unit) {
         attemptAutoSignIn(
@@ -310,6 +401,7 @@ fun AuthScreen(
                     Button(
                         onClick = {
                             errorMessage = null
+                            showCopySha1 = false
                             isLoading = true
                             onGoogleSignInClicked(
                                 context = context,
@@ -318,13 +410,15 @@ fun AuthScreen(
                                     isLoading = false
                                     onAuthSuccess()
                                 },
-                                onAuthError = { msg ->
+                                onAuthError = { msg, needsSha ->
                                     isLoading = false
                                     errorMessage = msg
+                                    showCopySha1 = needsSha
                                 },
                                 scope = scope,
                                 onAuthCancelled = {
                                     isLoading = false
+                                    errorMessage = "Sign-in was cancelled. Tap to try again."
                                 }
                             )
                         },
@@ -360,6 +454,25 @@ fun AuthScreen(
                             color = MaterialTheme.colorScheme.error,
                             textAlign = TextAlign.Center
                         )
+                    }
+
+                    if (showCopySha1 && !appSha1.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("App SHA-1", appSha1))
+                                Toast.makeText(context, "SHA-1 copied! Add it in Firebase Console.", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.testTag("copy_sha1_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Copy SHA-1 Fingerprint")
+                        }
                     }
                 }
             }
